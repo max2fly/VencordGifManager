@@ -231,7 +231,9 @@ export default definePlugin({
     authors: [Devs.Aria, {id: 236950175480807424n, name: "max2fly" }],
     patches: [
         {
-            find: "renderCategoryExtras",
+            // The category grid (class with the Favorites tile). Discord moved its old
+            // `renderCategoryExtras` marker out of this class (late 2026), so key on the prop instead.
+            find: "hideFavoritesTile",
             replacement: [
                 // This patch adds the collections to the gif part yk
                 {
@@ -294,11 +296,13 @@ export default definePlugin({
         // link. This guard runs before the default send / GifPaste's paste (userplugin patches
         // apply after built-ins). `this` is the picker component instance — passed so an async
         // probe can re-dispatch the real send once the gif is confirmed alive.
+        // `handleSelectGIF=` also exists in the (unused) redesigned picker, so anchor on the classic
+        // picker module. The 2nd arg is the click's `{ shiftKey }` and must survive a re-dispatch.
         {
-            find: "handleSelectGIF=",
+            find: "renderHeaderContent()",
             replacement: {
-                match: /handleSelectGIF=(\i)=>\{/,
-                replace: "$&if($self.handleSelectGif($1,this))return;"
+                match: /handleSelectGIF=\((\i),(\i)\)=>\{/,
+                replace: "$&if($self.handleSelectGif($1,this,$2))return;"
             }
         },
         // Capture Discord's favorite-gifs proto updater (the thing the ⭐ button drives) so we
@@ -508,7 +512,8 @@ export default definePlugin({
     // Runs at the top of Discord's handleSelectGIF, before the default send / GifPaste's paste.
     // Returns true to BLOCK that send when we want to handle the gif ourselves (recover from a
     // dead CDN link, or hold it while we verify the CDN). Returns false to let the send proceed.
-    handleSelectGif(gif: { url?: string; src?: string; }, instance: any) {
+    // `opts` is Discord's second handleSelectGIF arg (the click's `{ shiftKey }`), kept for re-dispatch.
+    handleSelectGif(gif: { url?: string; src?: string; }, instance: any, opts?: unknown) {
         if (!gif?.url) return false;
         // Second pass of a re-dispatch: we already probed this exact gif object and it was alive,
         // so let it straight through to the real send.
@@ -533,14 +538,14 @@ export default definePlugin({
 
         // Stale: hold the send, verify the CDN, then either recover (gone) or re-dispatch (alive).
         sendProbing.add(key);
-        void this.verifyThenSend(gif, key, rec, instance);
+        void this.verifyThenSend(gif, key, rec, instance, opts);
         return true;
     },
 
     // Async tail of handleSelectGif for a stale gif: probe the CDN and act on the verdict.
     // Only a confirmed delete (404 NoSuchKey) recovers from backup; expired/transient/ok all
     // send the link (transient is likely our own connectivity — don't punish the user).
-    async verifyThenSend(gif: { url?: string; }, key: string, rec: GifRecord, instance: any) {
+    async verifyThenSend(gif: { url?: string; }, key: string, rec: GifRecord, instance: any, opts?: unknown) {
         try {
             const verdict = await probeFreshUrl(key, gif.url!, rec.host);
             if (verdict === "unavailable") {
@@ -555,7 +560,7 @@ export default definePlugin({
             // (never drop the user's click — worst case it goes out as an attachment from disk).
             if (typeof instance?.handleSelectGIF === "function") {
                 probedGifs.add(gif);
-                instance.handleSelectGIF(gif);
+                instance.handleSelectGIF(gif, opts);
             } else {
                 console.error("[GifManager] can't re-dispatch send; falling back to backup");
                 void recoverGif(rec);
