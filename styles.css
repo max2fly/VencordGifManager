@@ -16,3 +16,64 @@
 .gifmgr-danger-btn:active {
     background-color: var(--control-critical-primary-background-active, var(--control-critical-primary-background-hover));
 }
+
+/* GifManager's own classic GIF tab (components/GifPanel.tsx), laid out like Discord's picker panel. */
+.gifmgr-panel {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow: hidden;
+    position: relative;
+}
+
+.gifmgr-panel-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    padding: 0 var(--custom-expression-picker-gutter, 16px) var(--custom-expression-picker-gutter, 16px);
+}
+
+.gifmgr-panel-search {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.gifmgr-panel-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--header-primary, var(--text-default));
+}
+
+.gifmgr-panel-back {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--interactive-normal, var(--interactive-icon-default));
+    cursor: pointer;
+}
+
+.gifmgr-panel-back:hover {
+    color: var(--interactive-hover, var(--interactive-icon-hover));
+}
+
+.gifmgr-panel-content {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+    position: relative;
+}

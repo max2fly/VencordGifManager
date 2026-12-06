@@ -23,6 +23,7 @@ import "./styles.css";
 import { addContextMenuPatch, findGroupChildrenByChildId, NavContextMenuPatchCallback, removeContextMenuPatch } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
+import ErrorBoundary from "@components/ErrorBoundary";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
 import { Devs } from "@utils/constants";
@@ -31,27 +32,30 @@ import definePlugin, { OptionType } from "@utils/types";
 import { Alerts, ContextMenuApi, FluxDispatcher, Menu, React, showToast, TextInput, useCallback, useState } from "@webpack/common";
 
 import * as CollectionManager from "./CollectionManager";
-import { GIF_ITEM_PREFIX, TRASH_CATEGORY_NAME } from "./constants";
-import { isReservedName, regularCollectionKeys, sortedRegularCollections } from "./utils/collectionOps";
-import * as GifLibrary from "./GifLibrary";
-import { getObjectUrl, getObjectUrlSync, isAnimatedSync, revokeAll } from "./gifCache";
-import { Collection, Gif, GifRecord, Props } from "./types";
-import { cacheGif, healthCheck, probeFreshUrl, rememberFreshUrl } from "./utils/favorites";
-import { getFormat } from "./utils/getFormat";
-import { getGif } from "./utils/getGif";
-import { classifyHost, getGifKey } from "./utils/gifKey";
-import { captureFavUpdater as captureFavUpdaterImpl, nativeFavorite } from "./utils/nativeFavorites";
-import { onMessageCreate, recoverGif } from "./utils/reupload";
-import { deleteOrphan, getOrphans, isOrphan, purgeTrash, setFavoriteKeys, sweepLeakedFiles } from "./utils/trash";
-import { downloadCollections, uploadGifCollections } from "./utils/settingsUtils";
-import { uuidv4 } from "./utils/uuidv4";
-import { ensureDragStyle, removeDragStyle, startDragReorder } from "./utils/dragReorder";
-import { disableMediaStar, enableMediaStar, loadPersistedFavorites, syncFavoritedUrls } from "./utils/mediaStar";
-import { getItemFromNode } from "./utils/reactInternals";
-import { classifyMedia } from "./utils/formatClass";
 import { openCaptionEditor } from "./components/CaptionEditorModal";
+import { GifPanel } from "./components/GifPanel";
+import { GIF_ITEM_PREFIX } from "./constants";
+import { isAnimatedSync, revokeAll } from "./gifCache";
+import * as GifLibrary from "./GifLibrary";
+import { Collection, Gif, GifRecord } from "./types";
 import { disableCaptionNavButton, enableCaptionNavButton } from "./utils/captionNavButton";
+import { isReservedName } from "./utils/collectionOps";
+import { missingGifPieces } from "./utils/discordGif";
+import { ensureDragStyle, removeDragStyle, startDragReorder } from "./utils/dragReorder";
+import { cacheGif, probeFreshUrl } from "./utils/favorites";
+import { classifyMedia } from "./utils/formatClass";
+import { getGif } from "./utils/getGif";
+import { getGifKey } from "./utils/gifKey";
 import { convertAndStage, loadSource } from "./utils/mediaConvert";
+import { disableMediaStar, enableMediaStar, loadPersistedFavorites } from "./utils/mediaStar";
+import { captureFavUpdater as captureFavUpdaterImpl, nativeFavorite } from "./utils/nativeFavorites";
+import { getPanelView, rerenderPanel } from "./utils/panelHandle";
+import { disablePickerResize, enablePickerResize } from "./utils/pickerResize";
+import { getItemFromNode } from "./utils/reactInternals";
+import { onMessageCreate, recoverGif } from "./utils/reupload";
+import { downloadCollections, uploadGifCollections } from "./utils/settingsUtils";
+import { deleteOrphan, isOrphan, purgeTrash, sweepLeakedFiles } from "./utils/trash";
+import { uuidv4 } from "./utils/uuidv4";
 
 // Send-time CDN probe: how recently a health check must have run for us to trust it and skip
 // the probe. Older than this and a click re-verifies the CDN before letting the link out.
@@ -80,6 +84,19 @@ export const settings = definePluginSettings({
         description: "The image / gif that will be shown when a collection has no images / gifs",
         type: OptionType.STRING,
         default: "https://i.imgur.com/TFatP8r.png"
+    },
+    // Expression picker size from our resize grips (utils/pickerResize.ts); 0 = Discord's default.
+    pickerWidth: {
+        type: OptionType.NUMBER,
+        description: "Expression picker width in px (0 = Discord default)",
+        default: 0,
+        hidden: true
+    },
+    pickerHeight: {
+        type: OptionType.NUMBER,
+        description: "Expression picker height in px (0 = Discord default)",
+        default: 0,
+        hidden: true
     },
     showFormatOutlines: {
         type: OptionType.BOOLEAN,
@@ -148,7 +165,7 @@ const addCollectionContextMenuPatch: NavContextMenuPatchCallback = (children, pr
     if (group && !group.some(child => child?.props?.id === "add-to-collection")) {
         group.push(
             // if i do it the normal way i get a invalid context menu thingy error -> Menu API only allows Items and groups of Items as children.
-            MenuThingy({ gif })
+            MenuThingy({ gif }) as React.ReactElement
         );
         // (Favoriting images/videos now lives on the hover ⭐ on the media itself — see mediaStar.ts.)
 
@@ -185,27 +202,6 @@ const addCollectionContextMenuPatch: NavContextMenuPatchCallback = (children, pr
 };
 
 
-function collectionKeySet(): Set<string> {
-    // Single source of truth (excludes reserved: media favorites must not hide themselves).
-    return regularCollectionKeys(CollectionManager.cache_collections);
-}
-
-// Coalesce the many "a gif just became locally available" callbacks (progressive
-// hydration of a large favorites list) into a single re-render, so we don't
-// forceUpdate hundreds of times.
-let updateTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingInstance: { forceUpdate?: () => void; } | null = null;
-function scheduleUpdate(instance: { forceUpdate?: () => void; }) {
-    pendingInstance = instance;
-    if (updateTimer) return;
-    updateTimer = setTimeout(() => {
-        updateTimer = null;
-        const i = pendingInstance;
-        pendingInstance = null;
-        i?.forceUpdate?.();
-    }, 120);
-}
-
 const OUTLINE_STYLE_ID = "gifmgr-fmt-style";
 function ensureOutlineStyle() {
     if (document.getElementById(OUTLINE_STYLE_ID)) return;
@@ -225,22 +221,25 @@ function ensureOutlineStyle() {
 }
 function removeOutlineStyle() { document.getElementById(OUTLINE_STYLE_ID)?.remove(); }
 
-export default definePlugin({
+// Typed outside the plugin object so it can reference the plugin without circular inference.
+function guardSend(gif: any, sender: { handleSelectGIF: (gif: any, opts?: unknown) => void; }, opts?: unknown): boolean {
+    return plugin.handleSelectGif(gif, sender, opts);
+}
+
+const plugin = definePlugin({
     name: "GifManager",
     description: "Locally backs up favorited gifs and organizes them into collections. Prevents embed failures and has in app image/gif editor",
-    authors: [Devs.Aria, {id: 236950175480807424n, name: "max2fly" }],
+    authors: [Devs.Aria, { id: 236950175480807424n, name: "max2fly" }],
     patches: [
+        // Mount GifManager's own classic panel as the GIF tab of BOTH expression pickers (classic and
+        // the 2026-11 redesign). It depends on nothing classic-only, so it survives the redesign rollout.
+        // Discord's own tab is passed along so the panel can fall back to it if Discord changes.
         {
-            // The category grid (class with the Favorites tile). Discord moved its old
-            // `renderCategoryExtras` marker out of this class (late 2026), so key on the prop instead.
-            find: "hideFavoritesTile",
-            replacement: [
-                // This patch adds the collections to the gif part yk
-                {
-                    match: /(render\(\){)(.{1,50}getItemGrid)/,
-                    replace: "$1;$self.insertCollections(this);$2"
-                },
-            ]
+            find: "expressionPicker?.onlyEmojis",
+            replacement: {
+                match: /(\.GIF&&\i\?\(0,\i\.jsx\)\()(\i(?:\.\i)?),\{(?=onSelectGIF:)/g,
+                replace: "$1$self.GifPanel,{gifmgrOriginal:$2,"
+            }
         },
         {
             find: "renderEmptyFavorite",
@@ -262,48 +261,6 @@ export default definePlugin({
                     replace: "$1$2onContextMenu: (e) => $self.collectionContextMenu(e, this),onMouseDown: (e) => $self.onItemMouseDown(e, this),\"data-gifmgr-fmt\": $self.formatClass(this.props.item),"
                 }
             ]
-        },
-        {
-            find: "renderHeaderContent()",
-            replacement: [
-                // Replaces this.props.resultItems with the collection.gifs
-                {
-                    match: /(renderContent\(\){)(.{1,50}resultItems)/,
-                    replace: "$1$self.renderContent(this);$2"
-                },
-                // NOTE: the "Caption maker" button used to be spliced here (search-bar row).
-                // It now lives in the ExpressionPicker tab row via utils/captionNavButton.ts
-                // (DOM injection off the stable tablist), so no header patch is needed.
-            ]
-        },
-        /*
-        problem:
-            when you click your collection in the gifs picker discord enters the collection name into the search bar
-            which causes discord to fetch the gifs from their api. This causes a tiny flash when the gifs have fetched successfully
-        solution:
-            if query starts with gc: and collection is not null then return early and prevent the fetch
-        */
-        {
-            find: "type:\"GIF_PICKER_QUERY\"",
-            replacement: {
-                match: /(function \i\(.{1,10}\){)(.{1,100}.GIFS_SEARCH,query:)/,
-                replace:
-                    "$1if($self.shouldStopFetch(arguments[0])) return;$2"
-            }
-        },
-        // Clicking a saved gif verifies the CDN copy still exists before the link goes out; if
-        // it's gone (and we have a local backup) we recover from disk instead of sending a dead
-        // link. This guard runs before the default send / GifPaste's paste (userplugin patches
-        // apply after built-ins). `this` is the picker component instance — passed so an async
-        // probe can re-dispatch the real send once the gif is confirmed alive.
-        // `handleSelectGIF=` also exists in the (unused) redesigned picker, so anchor on the classic
-        // picker module. The 2nd arg is the click's `{ shiftKey }` and must survive a re-dispatch.
-        {
-            find: "renderHeaderContent()",
-            replacement: {
-                match: /handleSelectGIF=\((\i),(\i)\)=>\{/,
-                replace: "$&if($self.handleSelectGif($1,this,$2))return;"
-            }
         },
         // Capture Discord's favorite-gifs proto updater (the thing the ⭐ button drives) so we
         // can add/remove favorites by arbitrary url during recovery rebase. Keyed on the stable
@@ -328,6 +285,13 @@ export default definePlugin({
         void loadPersistedFavorites();
         enableMediaStar();
         enableCaptionNavButton();
+        enablePickerResize({
+            get: () => ({ width: settings.store.pickerWidth || undefined, height: settings.store.pickerHeight || undefined }),
+            set: size => {
+                if (size.width != null) settings.store.pickerWidth = size.width;
+                if (size.height != null) settings.store.pickerHeight = size.height;
+            }
+        });
 
         addContextMenuPatch("message", addCollectionContextMenuPatch);
     },
@@ -338,6 +302,7 @@ export default definePlugin({
         removeOutlineStyle();
         disableMediaStar();
         disableCaptionNavButton();
+        disablePickerResize();
         removeContextMenuPatch("message", addCollectionContextMenuPatch);
     },
     flux: {
@@ -368,148 +333,23 @@ export default definePlugin({
     CollectionManager,
     GifLibrary,
 
-    sillyInstance: null as any,
-    sillyContentInstance: null as any,
+    // The GIF tab of both expression pickers (mounted by the first patch). Discord's props pass
+    // through; clicks go through our send guard first. If a Discord piece the panel borrows is gone,
+    // or the panel crashes, Discord's own GIF tab renders instead so the tab never goes blank.
+    GifPanel: ErrorBoundary.wrap(({ gifmgrOriginal: Original, ...props }: any) => (
+        Original && missingGifPieces().length
+            ? <Original {...props} />
+            : <GifPanel {...props} guard={guardSend} placeholderSrc={settings.store.defaultEmptyCollectionImage} />
+    ), {
+        fallback: ({ wrappedProps: { gifmgrOriginal: Original, ...props } }: any) => (Original ? <Original {...props} /> : null)
+    }),
 
     get collections(): Collection[] {
         CollectionManager.refreshCacheCollection();
         return CollectionManager.cache_collections;
     },
 
-    renderContent(instance) {
-        // Hide collection members from the favorites grid + render favorites from disk + backfill cache.
-        // props.favorites is the live favorites array (same source favGifSearch uses).
-        if (Array.isArray(instance.props.favorites)) {
-            this.sillyContentInstance = instance;
-            // Reconcile the media-star's favorited-state set against the authoritative native
-            // favorites list (catches favorites added/removed on another device).
-            syncFavoritedUrls(instance.props.favorites.map((f: any) => f?.url).filter(Boolean));
-            const inCol = collectionKeySet();
-            const favKeys = new Set<string>();
-            const out: any[] = [];
-            for (const fav of instance.props.favorites) {
-                const key = getGifKey(fav.url);
-                favKeys.add(key);
-                // Maintain backup + health for ALL favorites — including collection members,
-                // which stay native favorites — using the fresh signed url Discord gives us here.
-                cacheGif(fav).then(newly => { if (newly) scheduleUpdate(instance); });
-                healthCheck(fav);
-                // Stash the fresh signed url so the send-time probe has a live url to check
-                // (our tile swap below replaces src with a local blob:). Prefer the signed src.
-                rememberFreshUrl(key, fav.src && !fav.src.startsWith("blob:") ? fav.src : fav.url);
-
-                if (inCol.has(key)) continue;            // hidden from the grid (lives in a collection)
-
-                const local = getObjectUrlSync(key);
-                out.push(local ? { ...fav, src: local } : fav);
-            }
-            instance.props.favorites = out;
-            // Snapshot what's favorited so the trashcan knows which cached gifs are orphaned.
-            setFavoriteKeys(favKeys);
-        }
-
-        // Trash view: cached gifs no longer favorited / in a collection. These are LOCAL-only by
-        // design — never emit a remote src (it would 404 on the dead cdn url). Render only items
-        // whose local blob is ready; kick hydration for the rest so they appear next render.
-        if (instance.props.query === TRASH_CATEGORY_NAME) {
-            this.sillyContentInstance = instance;
-            instance.props.resultItems = getOrphans().map(r => {
-                const local = getObjectUrlSync(r.key);
-                if (!local) {
-                    // disk read ONLY — never download (trash is local-by-design, no requests)
-                    getObjectUrl(r).then(url => { if (url) scheduleUpdate(instance); });
-                    return null; // not hydrated yet — skip until the local blob is ready
-                }
-                // src is always a blob: here, so the cached file's extension is the only format signal.
-                return { id: r.key, format: getFormat(r.url, r.localExt), src: local, url: r.url, width: r.width, height: r.height };
-            }).filter(Boolean).reverse();
-            return;
-        }
-
-        // Collection view: swap in the collection's gifs, rendered from disk.
-        // Collections are matched by exact name (the clicked category name lands in the query).
-        const collection = instance.props.query ? this.collections.find(c => c.name === instance.props.query) : undefined;
-        if (collection) {
-            this.sillyContentInstance = instance;
-            instance.props.resultItems = collection.gifs.map(g => {
-                const key = getGifKey(g.url);
-                const local = getObjectUrlSync(key);
-                if (!local) cacheGif(g).then(newly => { if (newly) scheduleUpdate(instance); });
-                return {
-                    id: g.id,
-                    // A blob: src carries no extension, so hand getFormat the durable url + the
-                    // cached file's real extension. Never reuse a stored format (it's stale).
-                    format: getFormat(g.url, GifLibrary.getRecord(key)?.localExt),
-                    src: local ?? g.src,
-                    url: g.url,
-                    width: g.width,
-                    height: g.height
-                };
-            }).reverse();
-        }
-    },
-
-    insertCollections(instance: { props: Props; }) {
-        try {
-            this.sillyInstance = instance;
-            // Render each collection's cover from the local cache. The stored cover src is a
-            // signature-stripped CDN url that 404s as an <img>; prefer the local blob, fall
-            // back to the durable (non-CDN) src or the placeholder so we never request a dead url.
-            const cats: any[] = [];
-
-            // Regular collections, in explicit `order`.
-            // The stored `c.format` is stale by construction — it was derived from the url by whatever
-            // parser existed when the gif was added — so recompute it from the src we actually render,
-            // or the tile renders image bytes inside a <video> and shows up black.
-            for (const c of sortedRegularCollections(this.collections)) {
-                const cover = c.gifs[c.gifs.length - 1];
-                if (!cover) { cats.push({ ...c, format: getFormat(c.src) }); continue; }
-                const key = getGifKey(cover.url);
-                const local = getObjectUrlSync(key);
-                if (!local) cacheGif(cover).then(newly => { if (newly) scheduleUpdate(instance); });
-                const fallback = classifyHost(cover.url) === "cdn" ? settings.store.defaultEmptyCollectionImage : c.src;
-                const src = local ?? fallback;
-                cats.push({
-                    ...c,
-                    src,
-                    // Only the local blob shows the COVER; any fallback is a different url (the
-                    // placeholder image or the durable src), so classify whichever one we emit.
-                    format: local ? getFormat(cover.url, GifLibrary.getRecord(key)?.localExt) : getFormat(src)
-                });
-            }
-
-            // Append the trashcan (cached gifs no longer favorited / in a collection), if any.
-            // Also append it when there are NO collections at all — even with an empty trash:
-            // Discord's category grid gates off (and drops the native Favorites tile with it)
-            // when trendingCategories is empty, so we always keep at least one tile so Favorites
-            // still renders for a fresh / collection-less user.
-            const orphans = getOrphans();
-            if (orphans.length || cats.length === 0) {
-                const coverRec = orphans[orphans.length - 1];
-                const coverBlob = coverRec && getObjectUrlSync(coverRec.key);
-                cats.push({
-                    type: "Category",
-                    name: TRASH_CATEGORY_NAME,
-                    src: coverBlob || settings.store.defaultEmptyCollectionImage,
-                    format: coverBlob
-                        ? getFormat(coverRec.url, coverRec.localExt)
-                        : getFormat(settings.store.defaultEmptyCollectionImage),
-                    gifs: []
-                });
-            }
-
-            instance.props.trendingCategories = cats;
-        } catch (err) {
-            console.error(err);
-        }
-    },
-
-    shouldStopFetch(query: string) {
-        // A query matching a collection name (or the trashcan) is a category click, not a search.
-        return query === TRASH_CATEGORY_NAME || (query != null && this.collections.some(c => c.name === query));
-    },
-
-    // Runs at the top of Discord's handleSelectGIF, before the default send / GifPaste's paste.
+    // Runs before every GIF-panel send (and before GifPaste's paste, which hooks further down).
     // Returns true to BLOCK that send when we want to handle the gif ourselves (recover from a
     // dead CDN link, or hold it while we verify the CDN). Returns false to let the send proceed.
     // `opts` is Discord's second handleSelectGIF arg (the click's `{ shiftKey }`), kept for re-dispatch.
@@ -549,7 +389,7 @@ export default definePlugin({
         try {
             const verdict = await probeFreshUrl(key, gif.url!, rec.host);
             if (verdict === "unavailable") {
-                GifLibrary.setStatus(key, "gone");   // mutates the live record → rec.status is now "gone"
+                GifLibrary.setStatus(key, "gone"); // mutates the live record → rec.status is now "gone"
                 void recoverGif(rec);
                 return;
             }
@@ -574,8 +414,7 @@ export default definePlugin({
     // or clear that flag if it was set in error. A manual override of the 24h health check.
     toggleForget(record: GifRecord) {
         GifLibrary.setStatus(record.key, record.status === "gone" ? "ok" : "gone");
-        this.sillyContentInstance?.forceUpdate?.();
-        this.sillyInstance?.forceUpdate?.();
+        rerenderPanel();
     },
 
     // Shared gif right-click actions (used for favorites AND collection gifs): add-to-collection,
@@ -597,7 +436,7 @@ export default definePlugin({
     gifActionItems(item: any) {
         const record = item?.url ? GifLibrary.getRecord(getGifKey(item.url)) : undefined;
         return [
-            MenuThingy({ gif: { ...item, id: uuidv4() } }),
+            MenuThingy({ gif: { ...item, id: uuidv4() } }) as React.ReactElement,
             <Menu.MenuItem
                 key="add-caption"
                 id="add-caption"
@@ -651,9 +490,9 @@ export default definePlugin({
 
         // (A) Gif tile inside an open collection view (never Trash / favorites / search).
         if (item.id && item.url && item.name == null) {
-            const contentInst = this.sillyContentInstance;
-            const collectionName: string | undefined = contentInst?.props?.query;
-            if (!collectionName || collectionName === TRASH_CATEGORY_NAME) return;
+            const view = getPanelView();
+            if (view?.kind !== "collection") return;
+            const collectionName = view.name;
             if (!this.collections.some(c => c.name === collectionName)) return;
             startDragReorder({
                 startX: e.clientX, startY: e.clientY, button: e.button, sourceEl,
@@ -661,7 +500,7 @@ export default definePlugin({
                     const target = getItemFromNode(document.elementFromPoint(x, y));
                     // Target must be another gif tile (has url+id), not a category.
                     if (target?.url && target.id && target.id !== item.id)
-                        CollectionManager.reorderGif(collectionName, item.id, target.id).then(() => contentInst?.forceUpdate?.());
+                        CollectionManager.reorderGif(collectionName, item.id, target.id).then(rerenderPanel);
                 }
             });
             return;
@@ -669,14 +508,13 @@ export default definePlugin({
 
         // (B) Collection tile in the categories row (regular collections only; not reserved).
         if (item.name && !isReservedName(item.name) && this.collections.some(c => c.name === item.name)) {
-            const catsInst = this.sillyInstance;
             startDragReorder({
                 startX: e.clientX, startY: e.clientY, button: e.button, sourceEl,
                 onDrop: (x, y) => {
                     const target = getItemFromNode(document.elementFromPoint(x, y));
                     const targetName = target?.name;
                     if (targetName && !isReservedName(targetName) && targetName !== item.name && this.collections.some(c => c.name === targetName))
-                        CollectionManager.reorderCollection(item.name, targetName).then(() => catsInst?.forceUpdate?.());
+                        CollectionManager.reorderCollection(item.name, targetName).then(rerenderPanel);
                 }
             });
         }
@@ -686,7 +524,7 @@ export default definePlugin({
         const { item } = instance.props;
         if (item?.name && this.collections.some(c => c.name === item.name)) {
             if (isReservedName(item.name)) return; // media favorites: not renamable/deletable
-            const refresh = () => { this.sillyInstance && this.sillyInstance.forceUpdate(); };
+            const refresh = rerenderPanel;
             return ContextMenuApi.openContextMenu(e, () =>
                 <Menu.Menu navId="gif-collection-id" onClose={() => FluxDispatcher.dispatch({ type: "CONTEXT_MENU_CLOSE" })} aria-label="Collection">
                     <Menu.MenuItem
@@ -711,7 +549,7 @@ export default definePlugin({
             const refresh = () => {
                 instance.props.focused = false;
                 instance.forceUpdate();
-                this.sillyContentInstance && this.sillyContentInstance.forceUpdate();
+                rerenderPanel();
             };
             return ContextMenuApi.openContextMenu(e, () =>
                 <Menu.Menu
@@ -736,7 +574,7 @@ export default definePlugin({
         // Trashcan item: a cached gif that's no longer favorited / in a collection.
         if (item?.url && isOrphan(getGifKey(item.url))) {
             const record = GifLibrary.getRecord(getGifKey(item.url))!;
-            const refresh = () => { this.sillyContentInstance?.forceUpdate?.(); this.sillyInstance?.forceUpdate?.(); };
+            const refresh = rerenderPanel;
             return ContextMenuApi.openContextMenu(e, () =>
                 <Menu.Menu
                     navId="gif-collection-id"
@@ -775,6 +613,8 @@ export default definePlugin({
     },
 });
 
+export default plugin;
+
 
 
 const MenuThingy: React.FC<{ gif: Gif; }> = ({ gif }) => {
@@ -792,7 +632,7 @@ const MenuThingy: React.FC<{ gif: Gif; }> = ({ gif }) => {
                     key={col.name}
                     id={col.name}
                     label={col.name}
-                    action={() => CollectionManager.addToCollection(col.name, gif)}
+                    action={() => CollectionManager.addToCollection(col.name, gif).then(rerenderPanel)}
                 />
             ))}
 
@@ -824,7 +664,7 @@ function CreateCollectionModal({ gif, onClose, modalProps }: CreateCollectionMod
     const onSubmit = useCallback((e: React.FormEvent<HTMLFormElement> | React.MouseEvent<HTMLButtonElement, MouseEvent>) => {
         e.preventDefault();
         if (!name.length) return;
-        CollectionManager.createCollection(name, [gif]);
+        CollectionManager.createCollection(name, [gif]).then(rerenderPanel);
         onClose();
     }, [name]);
 
@@ -862,7 +702,10 @@ function RenameCollectionModal({ currentName, onClose, modalProps }: { currentNa
         e.preventDefault();
         if (!name.trim().length) return;
         const ok = await CollectionManager.renameCollection(currentName, name.trim());
-        if (ok) onClose();
+        if (ok) {
+            rerenderPanel();
+            onClose();
+        }
     }, [name, currentName]);
 
     return (
